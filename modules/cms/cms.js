@@ -58,14 +58,27 @@ function displayStaff(){
  const known=context?.sites?.some(x=>x.name.toLowerCase()===site);
  const matches=known?staffRecords.filter(r=>r.site.toLowerCase()===site):[];
  $('officers').innerHTML=unique(matches.map(r=>r.name)).map(v=>`<option value="${escapeHtml(v)}"></option>`).join('');
- $('contractors').innerHTML=unique([...providerDirectory,...staffRecords.map(r=>r.provider)]).map(v=>`<option value="${escapeHtml(v)}"></option>`).join('');
+ renderProviderOptions();
  $('officerHint').textContent=!known?'Unlisted site — enter the officer name manually.':!context?.api?.staffLookup?'Officer directory API not connected — enter the name manually.':matches.length?`${unique(matches.map(r=>r.name)).length} scheduled officer(s) for this site; manual entry is available.`:'No current officer records matched this site; enter the name manually.';
  syncProvider();
+}
+function uniqueProviders(values){
+ const names=new Map();
+ for(const value of values){
+  const name=String(value??'').trim().replace(/\s+/g,' ');
+  if(!name)continue;
+  const key=name.toLocaleLowerCase('en-GB');
+  if(!names.has(key))names.set(key,key==='securit'?'SecurIT':name);
+ }
+ return [...names.values()].sort((a,b)=>a.localeCompare(b,'en-GB'));
+}
+function renderProviderOptions(){
+ $('contractors').innerHTML=uniqueProviders([...providerDirectory,...staffRecords.map(r=>r.provider)]).map(v=>`<option value="${escapeHtml(v)}"></option>`).join('');
 }
 function syncProvider(){updateHistory();
  const site=$('site').value.trim().toLowerCase(),name=$('officer').value.trim().replace(/\s+/g,' ').toLowerCase();
  const matches=staffRecords.filter(r=>r.site.toLowerCase()===site&&r.name.replace(/\s+/g,' ').toLowerCase()===name);
- const providers=unique(matches.map(r=>r.provider));
+ const providers=uniqueProviders(matches.map(r=>r.provider));
  if(providers.length===1){$('contractor').value=providers[0];$('contractorHint').textContent='Auto-filled from the selected officer in Rolling Staff DB. You can override it.'}
  else if(providers.length>1){$('contractorHint').textContent='Multiple providers found for this officer. Select or enter the correct one.'}
  else {$('contractorHint').textContent='Select any known Labour Provider or enter one manually. Blank contractor records default to SecurIT.'}
@@ -77,18 +90,33 @@ function providerRows(data){
 }
 async function loadProviders(){
  const serial=++providerLookupSerial;
- if(!context?.api?.providerLookup){providerDirectory=['SecurIT'];displayStaff();return;}
- try{
-  const r=await fetch(context.api.providerLookup,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({email:context.email,token:context.token,siteName:''})});
+ const current=context;
+ const tasks=[];
+ const rosterUrl=window.TALOS_CONFIG?.api?.c247Filters;
+ if(current?.api?.providerLookup)tasks.push((async()=>{
+  const r=await fetch(current.api.providerLookup,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({email:current.email,token:current.token,siteName:''})});
   if(!r.ok)throw Error('HTTP '+r.status);
-  const providers=providerRows(await r.json());
+  return providerRows(await r.json());
+ })());
+ if(rosterUrl)tasks.push((async()=>{
+  const r=await fetch(rosterUrl,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify({})});
+  const data=await r.json();
+  if(!r.ok||!data?.success||!Array.isArray(data.labourProviders))throw Error('C247 provider lookup failed');
+  return data.labourProviders.map(row=>String(row?.['TALOS - C247 Roster[engagedby]']??'').trim()).filter(Boolean);
+ })());
+ // Independent sources: a failed lookup must not discard successful results.
+ let received=false;
+ await Promise.allSettled(tasks.map(async task=>{
+  const names=await task;
   if(serial!==providerLookupSerial)return;
-  providerDirectory=providers;
-  displayStaff();
- }catch(e){
-  if(serial!==providerLookupSerial)return;
-  providerDirectory=['SecurIT'];displayStaff();
-  $('contractorHint').textContent='Provider directory unavailable ('+e.message+'). Enter a provider manually; blank defaults to SecurIT.';
+  providerDirectory=uniqueProviders([...(received?providerDirectory:['SecurIT']),...names]);
+  received=true;
+  renderProviderOptions();
+ }));
+ if(serial!==providerLookupSerial)return;
+ if(!received){
+  renderProviderOptions();
+  $('contractorHint').textContent='Provider directories unavailable. Enter a provider manually; blank defaults to SecurIT.';
  }
 }
 function scheduleStaffLookup(){
